@@ -37,6 +37,12 @@ struct Lyrics: Equatable {
         }
         return low == 0 ? nil : low - 1
     }
+
+    /// Comienzo de la primera línea que aún no ha empezado en `time`.
+    func nextStart(after time: Double) -> Double? {
+        let next = (lineIndex(at: time) ?? -1) + 1
+        return next < lines.count ? lines[next].start : nil
+    }
 }
 
 // MARK: - Formato LRC
@@ -293,10 +299,9 @@ final class LyricsProvider {
         let finish: (Outcome) -> Void = { [weak self] outcome in
             guard let self, self.pendingKey == key else { return }
             self.pendingKey = nil
-            if self.found.count + self.missing.count > 200 {
-                self.found.removeAll()
-                self.missing.removeAll()
-            }
+            // Una letra con tiempos por palabra ocupa decenas de KB: se guardan pocas
+            if self.found.count >= 40 { self.found.removeAll() }
+            if self.missing.count >= 200 { self.missing.removeAll() }
             switch outcome {
             case .found(let lyrics):
                 self.found[key] = lyrics
@@ -388,7 +393,7 @@ final class LyricsProvider {
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await Network.session.data(for: request),
               let http = response as? HTTPURLResponse
         else { return nil }
         return (data, http.statusCode)

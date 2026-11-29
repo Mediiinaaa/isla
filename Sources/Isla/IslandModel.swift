@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreAudio
+import Observation
 import ServiceManagement
 
 enum Transient: Equatable {
@@ -72,13 +73,17 @@ enum Preference {
     }
 }
 
-final class IslandModel: ObservableObject {
-    @Published var notch = CGSize(width: 180, height: 32)
+/// Con @Observable cada vista se redibuja solo cuando cambia algo de lo que lee,
+/// no con cualquier cambio del modelo.
+@Observable
+final class IslandModel {
+    var notch = CGSize(width: 180, height: 32)
     /// La pantalla tiene notch de verdad y no uno simulado.
-    @Published var hardwareNotch = true
-    @Published var hovering = false {
+    var hardwareNotch = true
+    var hovering = false {
         didSet {
-            if hovering && !oldValue {
+            guard hovering != oldValue else { return }
+            if hovering {
                 media.refreshDetails()
                 // Se cierra mientras la capa aún es invisible, así no se ve el cambio
                 choosingOutput = false
@@ -88,48 +93,45 @@ final class IslandModel: ObservableObject {
         }
     }
     /// La lista de salidas de audio ocupa el sitio del reproductor en la isla desplegada.
-    @Published var choosingOutput = false
-    @Published private(set) var transient: Transient? { didSet { updateCompact() } }
-    @Published private(set) var track: Track? {
+    var choosingOutput = false
+    private(set) var transient: Transient? { didSet { updateCompact() } }
+    private(set) var track: Track? {
         didSet {
             updateCompact()
             updatePositionSync()
         }
     }
-    @Published private(set) var lyrics: Lyrics?
-    @Published private(set) var showLyrics = true
-    @Published private(set) var outputs: [AudioOutput] = []
-    @Published private(set) var currentOutput = AudioObjectID(kAudioObjectUnknown)
+    private(set) var lyrics: Lyrics?
+    private(set) var showLyrics = true
+    private(set) var outputs: [AudioOutput] = []
+    private(set) var currentOutput = AudioObjectID(kAudioObjectUnknown)
     /// Conserva lo último mostrado para que se vea mientras la capa se desvanece.
-    @Published private(set) var compact = CompactContent.music
-    @Published private(set) var artwork: NSImage? {
-        didSet {
-            artworkColor = artwork?.averageColor
-        }
-    }
-    @Published private(set) var artworkColor: NSColor?
-    @Published private(set) var events: [CalendarEvent] = []
-    @Published private(set) var calendarEnabled = false
-    @Published private(set) var useArtworkColor = true
-    @Published private(set) var showPercentage = false
-    @Published private(set) var battery: BatteryState?
-    @Published private(set) var showMusic = true { didSet { updateCompact() } }
+    private(set) var compact = CompactContent.music
+    private(set) var artwork: NSImage?
+    private(set) var artworkColor: NSColor?
+    private(set) var events: [CalendarEvent] = []
+    private(set) var calendarEnabled = false
+    private(set) var useArtworkColor = true
+    private(set) var showPercentage = false
+    private(set) var battery: BatteryState?
+    private(set) var showMusic = true { didSet { updateCompact() } }
 
-    private let media = MediaMonitor()
-    private let power = PowerMonitor()
-    private let volume = VolumeMonitor()
-    private let brightness = BrightnessControl()
-    private let calendar = CalendarMonitor()
-    private let keepAwake = KeepAwake()
-    private let lyricsProvider = LyricsProvider()
-    private var lyricsKey: String?
-    private var lyricsRequested = false
-    private var positionSync: Timer?
-    private var clock: Timer?
-    private var lastChimeHour = Calendar.current.component(.hour, from: Date())
-    private lazy var keyTap = HUDKeyTap { [weak self] key in self?.handle(key) ?? false }
-    private var dismissal: DispatchWorkItem?
-    private var permissionRetry: Timer?
+    @ObservationIgnored private let media = MediaMonitor()
+    @ObservationIgnored private let power = PowerMonitor()
+    @ObservationIgnored private let volume = VolumeMonitor()
+    @ObservationIgnored private let brightness = BrightnessControl()
+    @ObservationIgnored private let calendar = CalendarMonitor()
+    @ObservationIgnored private let keepAwake = KeepAwake()
+    @ObservationIgnored private let lyricsProvider = LyricsProvider()
+    @ObservationIgnored private var lyricsKey: String?
+    @ObservationIgnored private var lyricsRequested = false
+    @ObservationIgnored private var positionSync: Timer?
+    @ObservationIgnored private var clock: Timer?
+    /// Próxima hora en punto en que sonará el aviso, si está activado.
+    @ObservationIgnored private var nextChime: Date?
+    @ObservationIgnored private lazy var keyTap = HUDKeyTap { [weak self] key in self?.handle(key) ?? false }
+    @ObservationIgnored private var dismissal: DispatchWorkItem?
+    @ObservationIgnored private var permissionRetry: Timer?
 
     var mode: IslandMode {
         if hovering { return .expanded }
@@ -189,11 +191,16 @@ final class IslandModel: ObservableObject {
                 self.show(.track(title: new.title, artist: new.artist), duration: duration)
             }
         }
-        media.onArtwork = { [weak self] in self?.artwork = $0 }
+        media.onArtwork = { [weak self] artwork in
+            guard let self else { return }
+            if self.artwork !== artwork?.image { self.artwork = artwork?.image }
+            if self.artworkColor != artwork?.color { self.artworkColor = artwork?.color }
+        }
         media.start()
 
+        // macOS avisa a menudo sin que cambie ni el nivel ni el cargador: entonces no se redibuja nada
         power.onChange = { [weak self] new in
-            guard let self else { return }
+            guard let self, new != self.battery else { return }
             let previous = self.battery
             self.battery = new
             guard let previous, let new else { return }
@@ -222,7 +229,10 @@ final class IslandModel: ObservableObject {
         volume.start()
         refreshOutputs()
 
-        calendar.onChange = { [weak self] in self?.events = $0 }
+        calendar.onChange = { [weak self] in
+            self?.events = $0
+            self?.scheduleClock()
+        }
         calendar.onReminder = { [weak self] event, minutes in
             guard let self else { return }
             self.show(.event(title: event.title, minutes: minutes), duration: 5)
@@ -238,7 +248,18 @@ final class IslandModel: ObservableObject {
             self.show(.lowPower)
         }
 
-        clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.tick() }
+        // Al despertar o al cambiar de día se revisa todo; si cambia la hora del sistema, también la del aviso
+        let center = NotificationCenter.default
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.tick()
+        }
+        center.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in self?.tick() }
+        for name in [Notification.Name.NSSystemClockDidChange, .NSSystemTimeZoneDidChange] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.nextChime = nil
+                self?.tick()
+            }
+        }
 
         applyPreferences()
         NotificationCenter.default.addObserver(
@@ -297,9 +318,12 @@ final class IslandModel: ObservableObject {
     private func updatePositionSync() {
         let needed = hovering && track?.isPlaying == true
         if needed, positionSync == nil {
-            positionSync = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
                 self?.media.syncPosition()
             }
+            timer.tolerance = 1
+            RunLoop.main.add(timer, forMode: .common)
+            positionSync = timer
         } else if !needed, let timer = positionSync {
             timer.invalidate()
             positionSync = nil
@@ -345,6 +369,7 @@ final class IslandModel: ObservableObject {
         if replace != keyTap.isRunning || (replace && permissionRetry == nil && !keyTap.isRunning) {
             updateKeyTap(replace: replace)
         }
+        scheduleClock()
     }
 
     private func updateKeyTap(replace: Bool) {
@@ -357,11 +382,14 @@ final class IslandModel: ObservableObject {
         let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         if AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary), keyTap.start() { return }
         // El usuario concede el permiso de Accesibilidad en Ajustes del Sistema
-        permissionRetry = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] timer in
             guard let self, AXIsProcessTrusted(), self.keyTap.start() else { return }
             timer.invalidate()
             self.permissionRetry = nil
         }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        permissionRetry = timer
     }
 
     /// Devuelve true si la tecla se ha atendido; si no, llega al sistema como siempre.
@@ -377,17 +405,45 @@ final class IslandModel: ObservableObject {
         }
     }
 
+    /// Antes se comprobaba todo cada 30 segundos. Ahora el reloj despierta solo cuando toca algo:
+    /// la hora en punto si suena el aviso, un recordatorio o el final de un evento. Sin nada de eso, nunca.
+    private func scheduleClock() {
+        clock?.invalidate()
+        clock = nil
+        let now = Date()
+        if enabled(Preference.hourlyChime) {
+            if nextChime == nil {
+                nextChime = Calendar.current.nextDate(after: now, matching: DateComponents(minute: 0, second: 0), matchingPolicy: .nextTime)
+            }
+        } else {
+            nextChime = nil
+        }
+        var next = nextChime
+        if calendarEnabled {
+            let minutes = enabled(Preference.eventReminder) ? UserDefaults.standard.integer(forKey: Preference.eventMinutes) : nil
+            if let deadline = calendar.nextDeadline(after: now, reminderMinutes: minutes) {
+                next = min(next ?? deadline, deadline)
+            }
+        }
+        guard let next else { return }
+        let timer = Timer(fire: next, interval: 0, repeats: false) { [weak self] _ in self?.tick() }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        clock = timer
+    }
+
     private func tick() {
-        let hour = Calendar.current.component(.hour, from: Date())
-        if hour != lastChimeHour {
-            lastChimeHour = hour
+        if let chime = nextChime, Date() >= chime {
+            nextChime = nil
             if enabled(Preference.hourlyChime) { NSSound(named: "Tink")?.play() }
         }
-        guard calendarEnabled else { return }
-        calendar.refresh()
-        if enabled(Preference.eventReminder) {
-            calendar.fireReminders(minutesBefore: UserDefaults.standard.integer(forKey: Preference.eventMinutes))
+        if calendarEnabled {
+            calendar.refresh()
+            if enabled(Preference.eventReminder) {
+                calendar.fireReminders(minutesBefore: UserDefaults.standard.integer(forKey: Preference.eventMinutes))
+            }
         }
+        scheduleClock()
     }
 
     private func show(_ value: Transient, duration: Double = 1.8) {

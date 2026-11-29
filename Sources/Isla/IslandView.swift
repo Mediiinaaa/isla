@@ -54,19 +54,47 @@ extension View {
     }
 }
 
-/// Como `.periodic`, pero sin despertar la vista mientras la capa está oculta.
-struct PausableSchedule: TimelineSchedule {
-    var interval: TimeInterval
+/// Despierta la vista al empezar cada minuto (la hora no muestra segundos) y nunca con la capa oculta.
+struct MinuteSchedule: TimelineSchedule {
     var paused: Bool
 
     func entries(from startDate: Date, mode: Mode) -> AnySequence<Date> {
-        guard !paused else { return AnySequence([startDate]) }
-        return AnySequence(sequence(first: startDate) { $0.addingTimeInterval(interval) })
+        guard !paused else { return AnySequence(CollectionOfOne(startDate)) }
+        let minute = Date(timeIntervalSinceReferenceDate: (startDate.timeIntervalSinceReferenceDate / 60).rounded(.down) * 60)
+        return AnySequence(sequence(first: minute) { $0.addingTimeInterval(60) })
+    }
+}
+
+/// Despierta la vista solo en los instantes de la canción en que cambia lo que enseña: el segundo
+/// del contador, la línea de la letra… En pausa o con la capa oculta, nunca.
+struct SongSchedule: TimelineSchedule {
+    var track: Track
+    var paused: Bool
+    /// Siguiente instante de la canción, en segundos, posterior al que recibe; nil si ya no cambia nada.
+    var next: (Double) -> Double?
+
+    func entries(from startDate: Date, mode: Mode) -> AnySequence<Date> {
+        guard !paused, track.isPlaying, let position = track.position(at: startDate) else {
+            return AnySequence(CollectionOfOne(startDate))
+        }
+        let end = track.duration ?? .greatestFiniteMagnitude
+        // Una centésima tarde, para que la vista ya lea el instante nuevo
+        let origin = startDate.addingTimeInterval(0.01 - position)
+        return AnySequence(sequence(state: (time: position, started: false)) { state -> Date? in
+            guard state.started else {
+                state.started = true
+                return startDate
+            }
+            guard let following = next(state.time), following > state.time, following <= end else { return nil }
+            state.time = following
+            return origin.addingTimeInterval(following)
+        })
     }
 }
 
 struct IslandView: View {
-    @ObservedObject var model: IslandModel
+    var model: IslandModel
+    private static let locale = Locale(identifier: "es_ES")
 
     private var isExpanded: Bool { model.mode == .expanded }
     /// Rebota solo al abrir: al cerrar, un rebote encogería la isla por debajo del notch y lo dejaría a la vista.
@@ -104,7 +132,7 @@ struct IslandView: View {
         .frame(width: model.size.width, height: model.size.height)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundStyle(.white)
-        .environment(\.locale, Locale(identifier: "es_ES"))
+        .environment(\.locale, Self.locale)
         .animation(spring, value: model.mode)
         .animation(spring, value: model.size)
     }
@@ -118,7 +146,7 @@ struct IslandView: View {
         case .music:
             compact(
                 left: { ArtworkView(image: model.artwork, size: 22, radius: 6) },
-                right: { MusicBars(active: model.mode == .music, color: Color(nsColor: model.accent)) }
+                right: { MusicBars(active: model.mode == .music, color: model.accent) }
             )
         case .transient(let transient):
             transientContent(transient)
@@ -254,41 +282,112 @@ struct LevelBar: View {
 }
 
 /// Ondas que bailan mientras suena la música y se recogen al pausar.
-/// Cada barra salta a una altura nueva y la animación la lleva hasta ella sin tirones.
-struct MusicBars: View {
+/// Las mueve Core Animation en el servidor de ventanas: mientras suenan no despiertan
+/// a la app ni a SwiftUI. Antes se redibujaban a la frecuencia de la pantalla sin parar.
+struct MusicBars: NSViewRepresentable {
     var active: Bool
-    var color: Color
-    var barWidth: CGFloat = 3
-    var maxHeight: CGFloat = 14
-    @State private var levels: [CGFloat] = [0.45, 0.8, 0.6, 0.35]
+    var color: NSColor
 
+    func makeNSView(context: Context) -> MusicBarsView { MusicBarsView() }
+
+    func updateNSView(_ view: MusicBarsView, context: Context) {
+        view.update(active: active, color: color)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: MusicBarsView, context: Context) -> CGSize? {
+        MusicBarsView.size
+    }
+}
+
+final class MusicBarsView: NSView {
+    private static let barWidth: CGFloat = 3
+    private static let maxHeight: CGFloat = 14
+    private static let spacing = barWidth * 0.7
     /// Las barras del centro tienden a subir más, como en un ecualizador.
     private static let weights: [CGFloat] = [0.75, 1, 0.9, 0.65]
+    /// Cada barra salta a una altura nueva en este tiempo.
+    private static let step: CFTimeInterval = 0.32
+    static let size = CGSize(width: barWidth * CGFloat(weights.count) + spacing * CGFloat(weights.count - 1), height: maxHeight)
+    private static var restHeight: CGFloat { max(barWidth, maxHeight * 0.22) }
 
-    var body: some View {
-        HStack(spacing: barWidth * 0.7) {
-            ForEach(levels.indices, id: \.self) { index in
-                Capsule()
-                    .fill(color)
-                    .frame(width: barWidth, height: max(barWidth, maxHeight * (active ? levels[index] : 0.22)))
+    private let bars: [CALayer]
+    private var active = false
+    private var color: NSColor?
+
+    init() {
+        bars = Self.weights.map { _ in CALayer() }
+        super.init(frame: CGRect(origin: .zero, size: Self.size))
+        wantsLayer = true
+        for (index, bar) in bars.enumerated() {
+            bar.cornerRadius = Self.barWidth / 2
+            bar.bounds = CGRect(x: 0, y: 0, width: Self.barWidth, height: Self.restHeight)
+            bar.position = CGPoint(x: CGFloat(index) * (Self.barWidth + Self.spacing) + Self.barWidth / 2, y: Self.maxHeight / 2)
+            layer?.addSublayer(bar)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize { Self.size }
+
+    func update(active: Bool, color: NSColor) {
+        if color != self.color {
+            self.color = color
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for bar in bars { bar.backgroundColor = color.cgColor }
+            CATransaction.commit()
+        }
+        guard active != self.active else { return }
+        self.active = active
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in bars.enumerated() {
+            // Se parte de donde está ahora para no dar un salto
+            let current = (bar.presentation() ?? bar).bounds.height
+            bar.removeAllAnimations()
+            if active {
+                dance(bar, weight: Self.weights[index], steps: 10 + index, from: current)
+            } else {
+                bar.bounds.size.height = Self.restHeight
+                let settle = CABasicAnimation(keyPath: "bounds.size.height")
+                settle.fromValue = current
+                settle.duration = 0.3
+                settle.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                bar.add(settle, forKey: "settle")
             }
         }
-        .frame(height: maxHeight)
-        .animation(.easeOut(duration: 0.3), value: active)
-        .task(id: active) {
-            guard active else { return }
-            while !Task.isCancelled {
-                withAnimation(.easeInOut(duration: 0.32)) {
-                    levels = Self.weights.map { $0 * .random(in: 0.3...1) }
-                }
-                try? await Task.sleep(for: .milliseconds(320))
-            }
-        }
+        CATransaction.commit()
+    }
+
+    /// Alturas al azar que se repiten en bucle; con un número de pasos distinto en cada barra
+    /// el conjunto tarda mucho en repetirse y parece aleatorio.
+    private func dance(_ bar: CALayer, weight: CGFloat, steps: Int, from current: CGFloat) {
+        var heights = (0..<steps).map { _ in max(Self.barWidth, Self.maxHeight * weight * .random(in: 0.3...1)) }
+        heights.append(heights[0])
+
+        let intro = CABasicAnimation(keyPath: "bounds.size.height")
+        intro.fromValue = current
+        intro.toValue = heights[0]
+        intro.duration = Self.step
+        intro.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        intro.fillMode = .forwards
+        intro.isRemovedOnCompletion = false
+        bar.add(intro, forKey: "intro")
+
+        let loop = CAKeyframeAnimation(keyPath: "bounds.size.height")
+        loop.values = heights
+        loop.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: steps)
+        loop.duration = Self.step * Double(steps)
+        loop.repeatCount = .infinity
+        loop.beginTime = bar.convertTime(CACurrentMediaTime(), from: nil) + Self.step
+        bar.add(loop, forKey: "dance")
     }
 }
 
 struct ExpandedView: View {
-    @ObservedObject var model: IslandModel
+    var model: IslandModel
     var active: Bool
 
     var body: some View {
@@ -319,7 +418,7 @@ struct ExpandedView: View {
     /// Hora y batería a ambos lados del notch físico.
     private var statusRow: some View {
         HStack {
-            TimelineView(PausableSchedule(interval: 1, paused: !active)) { context in
+            TimelineView(MinuteSchedule(paused: !active)) { context in
                 Text(context.date, format: .dateTime.hour().minute())
                     .monospacedDigit()
             }
@@ -336,7 +435,7 @@ struct ExpandedView: View {
 
     private var idleSection: some View {
         VStack(spacing: 2) {
-            TimelineView(PausableSchedule(interval: 1, paused: !active)) { context in
+            TimelineView(MinuteSchedule(paused: !active)) { context in
                 Text(context.date, format: .dateTime.weekday(.wide).day().month(.wide))
                     .font(.system(size: 15, weight: .semibold))
             }
@@ -417,7 +516,7 @@ struct ExpandedView: View {
 }
 
 struct OutputPicker: View {
-    @ObservedObject var model: IslandModel
+    var model: IslandModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -486,7 +585,8 @@ struct ProgressRow: View {
     @State private var scrubbing = false
 
     var body: some View {
-        TimelineView(PausableSchedule(interval: 0.5, paused: !active)) { context in
+        // Una vez por segundo de la canción, que es lo que cambia el contador
+        TimelineView(SongSchedule(track: track, paused: !active) { $0.rounded(.down) + 1 }) { context in
             let duration = track.duration ?? 0
             let position = dragFraction.map { $0 * duration } ?? track.position(at: context.date) ?? 0
             HStack(spacing: 8) {
