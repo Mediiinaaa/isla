@@ -43,6 +43,8 @@ Según lo que actives, Isla te pedirá:
 
 Las letras se buscan en [LRCLIB](https://lrclib.net), una base de datos abierta: para ello se envían el título, el artista y la duración de la canción. Puedes desactivarlas en **Ajustes → Música**.
 
+Si el reproductor no da la portada, Isla la busca por su cuenta: en Spotify con el identificador de la canción y, para Música, en el catálogo de Apple con el título y el artista.
+
 <sub>Parte de este proyecto se ha hecho con ayuda de Claude (Anthropic).</sub>
 
 ## Compilar desde el código

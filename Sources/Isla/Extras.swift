@@ -155,13 +155,14 @@ enum Network {
 
 // MARK: - Carátula
 
-struct Artwork {
+/// Inmutable una vez creada: se puede pasar del hilo en que se decodifica al principal.
+struct Artwork: @unchecked Sendable {
     /// La isla la dibuja a 56 puntos como mucho: 128 píxeles bastan en pantallas Retina.
     private static let maxPixels = 128
 
-    var image: NSImage
+    let image: NSImage
     /// Color medio de la imagen, aclarado si hace falta para que se lea sobre negro.
-    var color: NSColor?
+    let color: NSColor?
 
     /// Se decodifica ya reducida: una carátula de 3000 px ocuparía 36 MB en memoria y esta, 64 KB.
     init?(data: Data) {

@@ -85,6 +85,8 @@ struct Track: Equatable {
     var positionDate = Date()
     var shuffle: Bool?
     var repeatMode: RepeatMode?
+    /// «spotify:track:…»: con él se encuentra la portada aunque no haya permiso para preguntar a Spotify.
+    var spotifyID: String?
 
     func position(at date: Date) -> Double? {
         guard let position else { return nil }
@@ -128,8 +130,7 @@ private struct Details {
         guard wantsArtwork else { return }
         switch player {
         case .spotify:
-            if let link = player.get(AppleEvent.property("aUrl", of: track))?.text,
-               let url = URL(string: link), url.scheme == "https" {
+            if let link = player.get(AppleEvent.property("aUrl", of: track))?.text, let url = ArtworkLookup.secure(link) {
                 artwork = .url(url)
             }
         case .music:
@@ -218,21 +219,24 @@ final class MediaMonitor {
         let key = player.rawValue + track.title + track.artist
         let wantsArtwork = artworkKey != key
         queue.async { [weak self] in
-            guard let details = Details(player: player, artwork: wantsArtwork) else { return }
+            let details = Details(player: player, artwork: wantsArtwork)
             DispatchQueue.main.async {
                 guard let self, var latest = self.current, latest.player == player,
                       latest.title == track.title, latest.artist == track.artist
                 else { return }
-                latest.duration = details.duration
-                latest.position = details.position
-                latest.positionDate = Date()
-                latest.shuffle = details.shuffle
-                latest.repeatMode = details.repeatMode
-                self.current = latest
-                self.onChange?(latest)
+                if let details {
+                    latest.duration = details.duration
+                    latest.position = details.position
+                    latest.positionDate = Date()
+                    latest.shuffle = details.shuffle
+                    latest.repeatMode = details.repeatMode
+                    self.current = latest
+                    self.onChange?(latest)
+                }
+                // Aunque el reproductor no responda (sin permiso, por ejemplo) se busca la portada por otra vía
                 if wantsArtwork, self.artworkKey != key {
                     self.artworkKey = key
-                    self.loadArtwork(details.artwork)
+                    self.loadArtwork(details?.artwork ?? .none, for: latest)
                 }
             }
         }
@@ -261,24 +265,15 @@ final class MediaMonitor {
     }
 
     /// Se decodifica fuera del hilo principal y ya reducida al tamaño al que se dibuja.
-    private func loadArtwork(_ source: ArtworkSource) {
+    /// Si el reproductor no la da, se busca en Spotify por el ID de la canción o en el catálogo de Apple.
+    private func loadArtwork(_ source: ArtworkSource, for track: Track) {
         let key = artworkKey
-        let deliver: (Artwork?) -> Void = { [weak self] artwork in
-            DispatchQueue.main.async {
-                guard let self, self.artworkKey == key else { return }
-                self.onArtwork?(artwork)
-            }
-        }
-        switch source {
-        case .none:
-            onArtwork?(nil)
-        case .data(let data):
-            DispatchQueue.global(qos: .utility).async { deliver(Artwork(data: data)) }
-        case .url(let url):
-            onArtwork?(nil)
-            Network.session.dataTask(with: url) { data, _, _ in
-                deliver(data.flatMap(Artwork.init(data:)))
-            }.resume()
+        // Mientras llega la nueva no debe verse la de la canción anterior
+        if case .data = source {} else { onArtwork?(nil) }
+        Task { @MainActor [weak self] in
+            let artwork = await Task.detached(priority: .utility) { await ArtworkLookup.resolve(source, for: track) }.value
+            guard let self, self.artworkKey == key else { return }
+            self.onArtwork?(artwork)
         }
     }
 
@@ -306,6 +301,7 @@ final class MediaMonitor {
             track.duration = milliseconds.doubleValue / 1000
         }
         if let position = info?["Playback Position"] as? Double { track.position = position }
+        if player == .spotify { track.spotifyID = info?["Track ID"] as? String }
         update(track)
     }
 
@@ -317,8 +313,9 @@ final class MediaMonitor {
             let track = AppleEvent.property("pTrk")
             guard let title = player.get(AppleEvent.property("pnam", of: track))?.text else { return }
             let artist = player.get(AppleEvent.property("pArt", of: track))?.text ?? ""
+            let id = player == .spotify ? player.get(AppleEvent.property("ID  ", of: track))?.text : nil
             DispatchQueue.main.async {
-                self?.update(Track(player: player, title: title, artist: artist, isPlaying: true))
+                self?.update(Track(player: player, title: title, artist: artist, isPlaying: true, spotifyID: id))
             }
         }
     }
@@ -332,6 +329,91 @@ final class MediaMonitor {
         } else {
             refreshDetails()
         }
+    }
+}
+
+/// Portadas que el reproductor no da: Spotify las ofrece por oEmbed con el ID de la canción, sin cuenta,
+/// y las canciones de Apple Music que no están en la biblioteca no la dan por AppleScript.
+enum ArtworkLookup {
+    /// Spotify da a veces el enlace con «http», que macOS bloquea; el servidor sirve lo mismo por https.
+    static func secure(_ link: String) -> URL? {
+        guard var components = URLComponents(string: link),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https"
+        else { return nil }
+        components.scheme = "https"
+        return components.url
+    }
+
+    static func download(_ url: URL) async -> Artwork? {
+        guard let (data, response) = try? await Network.session.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return Artwork(data: data)
+    }
+
+    /// Fuera del hilo principal: decodificar y descargar no debe frenar la interfaz.
+    fileprivate static func resolve(_ source: ArtworkSource, for track: Track) async -> Artwork? {
+        var artwork: Artwork?
+        switch source {
+        case .data(let data): artwork = Artwork(data: data)
+        case .url(let url): artwork = await download(url)
+        case .none: break
+        }
+        if artwork == nil, let url = await fallback(for: track) { artwork = await download(url) }
+        return artwork
+    }
+
+    static func fallback(for track: Track) async -> URL? {
+        switch track.player {
+        case .spotify: return await spotify(id: track.spotifyID)
+        case .music: return await apple(title: track.title, artist: track.artist)
+        }
+    }
+
+    private static func spotify(id: String?) async -> URL? {
+        // Los archivos locales y los anuncios no tienen portada en Spotify
+        guard let id, id.hasPrefix("spotify:"), !id.hasPrefix("spotify:local:"), !id.hasPrefix("spotify:ad:"),
+              var components = URLComponents(string: "https://open.spotify.com/oembed")
+        else { return nil }
+        components.queryItems = [URLQueryItem(name: "url", value: id)]
+        struct Embed: Decodable { var thumbnail_url: String? }
+        guard let url = components.url,
+              let (data, response) = try? await Network.session.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let link = (try? JSONDecoder().decode(Embed.self, from: data))?.thumbnail_url
+        else { return nil }
+        return secure(link)
+    }
+
+    private static func apple(title: String, artist: String) async -> URL? {
+        guard !title.isEmpty, var components = URLComponents(string: "https://itunes.apple.com/search") else { return nil }
+        components.queryItems = [
+            URLQueryItem(name: "term", value: artist.isEmpty ? title : "\(title) \(artist)"),
+            URLQueryItem(name: "media", value: "music"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "5"),
+            URLQueryItem(name: "country", value: Locale.current.region?.identifier ?? "US"),
+        ]
+        struct Results: Decodable {
+            struct Item: Decodable {
+                var trackName: String?
+                var artistName: String?
+                var artworkUrl100: String?
+            }
+            var results: [Item]
+        }
+        guard let url = components.url,
+              let (data, response) = try? await Network.session.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let items = (try? JSONDecoder().decode(Results.self, from: data))?.results
+        else { return nil }
+        // Mejor la que coincide en título y artista; si no, la primera que dé el catálogo
+        func same(_ a: String?, _ b: String) -> Bool { a?.compare(b, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+        let item = items.first { same($0.trackName, title) && (artist.isEmpty || same($0.artistName, artist)) }
+            ?? items.first { same($0.trackName, title) } ?? items.first
+        // La miniatura de 100 px se puede pedir mayor cambiando su tamaño en el enlace
+        guard let link = item?.artworkUrl100?.replacingOccurrences(of: "100x100bb", with: "256x256bb") else { return nil }
+        return secure(link)
     }
 }
 
