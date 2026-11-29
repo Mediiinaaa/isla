@@ -1,6 +1,6 @@
 import AppKit
-import CoreImage
 import EventKit
+import ImageIO
 import IOKit.pwr_mgt
 
 // MARK: - Calendario
@@ -93,6 +93,19 @@ final class CalendarMonitor {
         }
     }
 
+    /// Próximo momento en que algo cambia sin que cambie el calendario: cuando toca avisar de un evento
+    /// o cuando uno termina y sale de la lista. Así no hace falta mirar cada pocos segundos.
+    func nextDeadline(after now: Date, reminderMinutes: Int?) -> Date? {
+        var next: Date?
+        for event in events {
+            if event.end > now { next = min(next ?? event.end, event.end) }
+            guard let minutes = reminderMinutes, !event.isAllDay, !reminded.contains(event.id), event.start > now else { continue }
+            let reminder = max(event.start.addingTimeInterval(-Double(minutes) * 60), now)
+            next = min(next ?? reminder, reminder)
+        }
+        return next
+    }
+
     private static func joinURL(in event: EKEvent) -> URL? {
         let text = [event.url?.absoluteString, event.location, event.notes].compactMap { $0 }.joined(separator: " ")
         let range = NSRange(text.startIndex..., in: text)
@@ -128,28 +141,73 @@ final class KeepAwake {
     }
 }
 
-// MARK: - Color de la carátula
+// MARK: - Red
 
-extension NSImage {
+enum Network {
+    /// Sin caché en disco: carátulas y letras no se escriben en el Mac.
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }()
+}
+
+// MARK: - Carátula
+
+struct Artwork {
+    /// La isla la dibuja a 56 puntos como mucho: 128 píxeles bastan en pantallas Retina.
+    private static let maxPixels = 128
+
+    var image: NSImage
     /// Color medio de la imagen, aclarado si hace falta para que se lea sobre negro.
-    var averageColor: NSColor? {
-        guard let data = tiffRepresentation, let input = CIImage(data: data),
-              let filter = CIFilter(name: "CIAreaAverage", parameters: [
-                  kCIInputImageKey: input,
-                  kCIInputExtentKey: CIVector(cgRect: input.extent),
-              ]),
-              let output = filter.outputImage
+    var color: NSColor?
+
+    /// Se decodifica ya reducida: una carátula de 3000 px ocuparía 36 MB en memoria y esta, 64 KB.
+    init?(data: Data) {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
+                  kCGImageSourceThumbnailMaxPixelSize: Self.maxPixels,
+              ] as CFDictionary)
         else { return nil }
-        var pixel = [UInt8](repeating: 0, count: 4)
-        CIContext().render(output, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
-        let color = NSColor(
-            red: CGFloat(pixel[0]) / 255,
-            green: CGFloat(pixel[1]) / 255,
-            blue: CGFloat(pixel[2]) / 255,
-            alpha: 1
-        )
+        image = NSImage(cgImage: thumbnail, size: .zero)
+        color = Self.averageColor(of: thumbnail)
+    }
+
+    /// Media en espacio lineal, como la calcularía Core Image, pero sin crear un contexto de Core Image.
+    private static func averageColor(of image: CGImage) -> NSColor? {
+        let width = image.width, height = image.height
+        guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let data = context.data else { return nil }
+        let pixels = data.bindMemory(to: UInt8.self, capacity: width * height * 4)
+        var sum: [Double] = [0, 0, 0]
+        for index in 0..<(width * height) {
+            for channel in 0..<3 { sum[channel] += linear[Int(pixels[index * 4 + channel])] }
+        }
+        let count = Double(width * height)
+        let rgb = sum.map { encoded($0 / count) }
+        let color = NSColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1)
         var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
         color.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
         return NSColor(hue: hue, saturation: min(saturation * 1.3, 1), brightness: max(brightness, 0.8), alpha: 1)
+    }
+
+    /// Curva sRGB de cada valor de 8 bits a luz lineal.
+    private static let linear: [Double] = (0...255).map { value in
+        let c = Double(value) / 255
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static func encoded(_ l: Double) -> CGFloat {
+        CGFloat(l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055)
     }
 }

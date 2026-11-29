@@ -11,6 +11,29 @@ enum Player: String {
 
     var bundleID: String { self == .spotify ? "com.spotify.client" : "com.apple.Music" }
     var notification: String { self == .spotify ? "com.spotify.client.PlaybackStateChanged" : "com.apple.Music.playerInfo" }
+
+    /// Códigos de su diccionario de scripting.
+    fileprivate var suite: String { self == .spotify ? "spfy" : "hook" }
+    fileprivate var shuffleProperty: String { self == .spotify ? "pShu" : "pShE" }
+    fileprivate var repeatProperty: String { self == .spotify ? "pRep" : "pRpt" }
+
+    /// Estas tres llamadas bloquean: solo se usan desde la cola del reproductor.
+    fileprivate func get(_ specifier: NSAppleEventDescriptor) -> NSAppleEventDescriptor? {
+        let event = AppleEvent.make("core", "getd", to: bundleID)
+        event.setParam(specifier, forKeyword: AppleEvent.code("----"))
+        return AppleEvent.send(event)
+    }
+
+    fileprivate func set(_ specifier: NSAppleEventDescriptor, to value: NSAppleEventDescriptor) {
+        let event = AppleEvent.make("core", "setd", to: bundleID)
+        event.setParam(specifier, forKeyword: AppleEvent.code("----"))
+        event.setParam(value, forKeyword: AppleEvent.code("data"))
+        AppleEvent.send(event)
+    }
+
+    fileprivate func perform(_ command: MediaCommand) {
+        AppleEvent.send(AppleEvent.make(suite, command.rawValue, to: bundleID))
+    }
 }
 
 enum RepeatMode: Equatable {
@@ -18,12 +41,36 @@ enum RepeatMode: Equatable {
 
     var symbol: String { self == .one ? "repeat.1" : "repeat" }
 
-    /// Spotify devuelve un booleano y Música el modo; el script de detalles escribe uno de los dos.
-    init(script text: String) {
-        switch text {
-        case "one": self = .one
-        case "all", "true": self = .all
-        default: self = .off
+    /// Spotify responde con un booleano y Música con «kRpO», «kAll» o «kRp1».
+    fileprivate init(_ value: NSAppleEventDescriptor?, player: Player) {
+        switch player {
+        case .spotify:
+            self = value?.bool == true ? .all : .off
+        case .music:
+            switch value?.enumCodeValue ?? 0 {
+            case AppleEvent.code("kRp1"): self = .one
+            case AppleEvent.code("kAll"): self = .all
+            default: self = .off
+            }
+        }
+    }
+
+    /// Música pasa por todas, una y desactivado; Spotify no permite repetir una sola.
+    fileprivate func next(for player: Player) -> RepeatMode {
+        switch (self, player) {
+        case (.off, _): return .all
+        case (.all, .music): return .one
+        default: return .off
+        }
+    }
+
+    fileprivate func descriptor(for player: Player) -> NSAppleEventDescriptor {
+        switch player {
+        case .spotify:
+            return AppleEvent.boolean(self != .off)
+        case .music:
+            let code = self == .one ? "kRp1" : self == .all ? "kAll" : "kRpO"
+            return NSAppleEventDescriptor(enumCode: AppleEvent.code(code))
         }
     }
 }
@@ -47,20 +94,62 @@ struct Track: Equatable {
 }
 
 enum MediaCommand: String {
-    case playPause = "playpause"
-    case next = "next track"
-    case previous = "previous track"
+    case playPause = "PlPs"
+    case next = "Next"
+    case previous = "Prev"
+}
+
+/// Dónde está la carátula: Spotify da un enlace y Música los bytes de la imagen.
+private enum ArtworkSource {
+    case none
+    case url(URL)
+    case data(Data)
+}
+
+/// Lo que las notificaciones no traen (o no traen fiable) y se pregunta al reproductor.
+private struct Details {
+    var duration: Double?
+    var position: Double?
+    var shuffle: Bool
+    var repeatMode: RepeatMode
+    var artwork = ArtworkSource.none
+
+    /// Envía un evento por dato, como haría AppleScript. Solo desde la cola del reproductor.
+    init?(player: Player, artwork wantsArtwork: Bool) {
+        // Sin posición el reproductor no ha respondido o no hay permiso: no se toca nada
+        guard let position = player.get(AppleEvent.property("pPos")) else { return nil }
+        let track = AppleEvent.property("pTrk")
+        self.position = position.number
+        // Spotify da la duración en milisegundos y Música en segundos
+        duration = player.get(AppleEvent.property("pDur", of: track))?.number.map { player == .spotify ? $0 / 1000 : $0 }
+        shuffle = player.get(AppleEvent.property(player.shuffleProperty))?.bool ?? false
+        repeatMode = RepeatMode(player.get(AppleEvent.property(player.repeatProperty)), player: player)
+        // La carátula solo se pide al cambiar de canción: en Música son los bytes de la imagen
+        guard wantsArtwork else { return }
+        switch player {
+        case .spotify:
+            if let link = player.get(AppleEvent.property("aUrl", of: track))?.text,
+               let url = URL(string: link), url.scheme == "https" {
+                artwork = .url(url)
+            }
+        case .music:
+            let raw = AppleEvent.property("pRaw", of: AppleEvent.element("cArt", at: 1, of: track))
+            if let data = player.get(raw)?.data, !data.isEmpty { artwork = .data(data) }
+        }
+    }
 }
 
 /// Spotify y Música anuncian cada cambio con una notificación distribuida.
 final class MediaMonitor {
     var onChange: ((Track?) -> Void)?
-    var onArtwork: ((NSImage?) -> Void)?
+    var onArtwork: ((Artwork?) -> Void)?
     private var current: Track?
     private var artworkKey: String?
     /// Una posición pedida antes de un salto llega con el valor antiguo y se descarta.
     private var seekDate = Date.distantPast
-    private let artworkPath = NSTemporaryDirectory() + "isla-artwork"
+    /// Una sola cola en segundo plano: los eventos llegan en orden y el hilo principal nunca espera,
+    /// ni siquiera mientras macOS pide permiso para controlar el reproductor.
+    private let queue = DispatchQueue(label: "io.github.mediiinaaa.isla.player", qos: .utility)
 
     func start() {
         for player in [Player.spotify, .music] {
@@ -77,49 +166,43 @@ final class MediaMonitor {
 
     func send(_ command: MediaCommand) {
         guard let player = current?.player else { return }
-        runAppleScript("tell application \"\(player.rawValue)\" to \(command.rawValue)") { _ in }
+        queue.async(qos: .userInitiated) { player.perform(command) }
     }
 
     func toggleShuffle() {
         guard var track = current else { return }
-        let command = track.player == .spotify ? "set shuffling to not shuffling" : "set shuffle enabled to not shuffle enabled"
-        runAppleScript("tell application \"\(track.player.rawValue)\" to \(command)") { _ in }
+        let player = track.player
+        queue.async(qos: .userInitiated) {
+            // Se lee el valor real, como «set shuffling to not shuffling»
+            let property = AppleEvent.property(player.shuffleProperty)
+            guard let shuffle = player.get(property)?.bool else { return }
+            player.set(property, to: AppleEvent.boolean(!shuffle))
+        }
         track.shuffle = !(track.shuffle ?? false)
         current = track
         onChange?(track)
     }
 
-    /// Música pasa por todas, una y desactivado; Spotify no permite repetir una sola desde AppleScript.
     func toggleRepeat() {
         guard var track = current else { return }
-        let mode = track.repeatMode ?? .off
-        let command: String
-        switch track.player {
-        case .spotify:
-            command = "set repeating to not repeating"
-            track.repeatMode = mode == .off ? .all : .off
-        case .music:
-            command = """
-            if song repeat is off then
-                set song repeat to all
-            else if song repeat is all then
-                set song repeat to one
-            else
-                set song repeat to off
-            end if
-            """
-            track.repeatMode = mode == .off ? .all : mode == .all ? .one : .off
+        let player = track.player
+        queue.async(qos: .userInitiated) {
+            let property = AppleEvent.property(player.repeatProperty)
+            guard let value = player.get(property) else { return }
+            player.set(property, to: RepeatMode(value, player: player).next(for: player).descriptor(for: player))
         }
-        runAppleScript("tell application \"\(track.player.rawValue)\"\n\(command)\nend tell") { _ in }
+        track.repeatMode = (track.repeatMode ?? .off).next(for: player)
         current = track
         onChange?(track)
     }
 
     func seek(to seconds: Double) {
         guard var track = current else { return }
-        // Se vuelve a preguntar al terminar para no leer la posición antigua mientras el reproductor salta.
-        runAppleScript("tell application \"\(track.player.rawValue)\" to set player position to \(String(format: "%.2f", seconds))") { [weak self] _ in
-            self?.refreshDetails()
+        let player = track.player
+        queue.async(qos: .userInitiated) { [weak self] in
+            player.set(AppleEvent.property("pPos"), to: NSAppleEventDescriptor(double: seconds))
+            // Se vuelve a preguntar al terminar para no leer la posición antigua mientras el reproductor salta.
+            DispatchQueue.main.async { self?.refreshDetails() }
         }
         track.position = seconds
         track.positionDate = Date()
@@ -131,104 +214,72 @@ final class MediaMonitor {
     /// Las notificaciones no traen carátula ni posición fiables, así que se piden al reproductor.
     func refreshDetails() {
         guard let track = current else { return }
-        let key = track.player.rawValue + track.title + track.artist
-        runAppleScript(detailsScript(for: track.player)) { [weak self] output in
-            guard let self, var latest = self.current, latest.player == track.player else { return }
-            let lines = output.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            guard lines.count == 5 else { return }
-            latest.duration = Self.number(lines[1])
-            latest.position = Self.number(lines[2])
-            latest.positionDate = Date()
-            latest.shuffle = lines[3] == "true"
-            latest.repeatMode = RepeatMode(script: lines[4])
-            self.current = latest
-            self.onChange?(latest)
-            if self.artworkKey != key {
-                self.artworkKey = key
-                self.loadArtwork(player: track.player, reference: lines[0])
+        let player = track.player
+        let key = player.rawValue + track.title + track.artist
+        let wantsArtwork = artworkKey != key
+        queue.async { [weak self] in
+            guard let details = Details(player: player, artwork: wantsArtwork) else { return }
+            DispatchQueue.main.async {
+                guard let self, var latest = self.current, latest.player == player,
+                      latest.title == track.title, latest.artist == track.artist
+                else { return }
+                latest.duration = details.duration
+                latest.position = details.position
+                latest.positionDate = Date()
+                latest.shuffle = details.shuffle
+                latest.repeatMode = details.repeatMode
+                self.current = latest
+                self.onChange?(latest)
+                if wantsArtwork, self.artworkKey != key {
+                    self.artworkKey = key
+                    self.loadArtwork(details.artwork)
+                }
             }
         }
     }
 
     /// Solo la posición: es barato y mantiene la letra a tiempo aunque se salte desde el propio reproductor.
     func syncPosition() {
-        guard let track = current, track.isPlaying,
-              !NSRunningApplication.runningApplications(withBundleIdentifier: track.player.bundleID).isEmpty
-        else { return }
+        guard let track = current, track.isPlaying else { return }
         let requested = Date()
-        runAppleScript("tell application \"\(track.player.rawValue)\" to return player position") { [weak self] output in
-            guard let self, requested > self.seekDate, var latest = self.current, latest.player == track.player,
-                  latest.title == track.title, latest.artist == track.artist, let position = Self.number(output)
-            else { return }
-            let now = Date()
-            // Un desfase pequeño es el propio retraso de osascript: corregirlo haría temblar la barra
-            if let estimated = latest.position(at: now), abs(estimated - position) < 0.3 { return }
-            latest.position = position
-            latest.positionDate = now
-            self.current = latest
-            self.onChange?(latest)
+        // Si el reproductor se ha cerrado el evento falla al momento, sin volver a abrirlo
+        queue.async { [weak self] in
+            guard let position = track.player.get(AppleEvent.property("pPos"))?.number else { return }
+            DispatchQueue.main.async {
+                guard let self, requested > self.seekDate, var latest = self.current, latest.player == track.player,
+                      latest.title == track.title, latest.artist == track.artist
+                else { return }
+                let now = Date()
+                // Un desfase pequeño es el propio retraso de la respuesta: corregirlo haría temblar la barra
+                if let estimated = latest.position(at: now), abs(estimated - position) < 0.3 { return }
+                latest.position = position
+                latest.positionDate = now
+                self.current = latest
+                self.onChange?(latest)
+            }
         }
     }
 
-    private func detailsScript(for player: Player) -> String {
-        switch player {
-        case .spotify:
-            return """
-            tell application "Spotify"
-                return (artwork url of current track) & linefeed & ((duration of current track) / 1000) & linefeed & (player position) & linefeed & shuffling & linefeed & repeating
-            end tell
-            """
-        case .music:
-            return """
-            set hasArt to false
-            tell application "Music"
-                set d to duration of current track
-                set p to player position
-                set s to shuffle enabled
-                if song repeat is one then
-                    set r to "one"
-                else if song repeat is all then
-                    set r to "all"
-                else
-                    set r to "off"
-                end if
-                try
-                    set a to raw data of artwork 1 of current track
-                    set hasArt to true
-                end try
-            end tell
-            if hasArt then
-                set f to open for access (POSIX file "\(artworkPath)") with write permission
-                set eof f to 0
-                write a to f
-                close access f
-            end if
-            return (hasArt as text) & linefeed & d & linefeed & p & linefeed & s & linefeed & r
-            """
+    /// Se decodifica fuera del hilo principal y ya reducida al tamaño al que se dibuja.
+    private func loadArtwork(_ source: ArtworkSource) {
+        let key = artworkKey
+        let deliver: (Artwork?) -> Void = { [weak self] artwork in
+            DispatchQueue.main.async {
+                guard let self, self.artworkKey == key else { return }
+                self.onArtwork?(artwork)
+            }
         }
-    }
-
-    private func loadArtwork(player: Player, reference: String) {
-        switch player {
-        case .music:
-            onArtwork?(reference == "true" ? NSImage(contentsOfFile: artworkPath) : nil)
-        case .spotify:
+        switch source {
+        case .none:
             onArtwork?(nil)
-            guard let url = URL(string: reference), url.scheme == "https" else { return }
-            let key = artworkKey
-            URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-                let image = data.flatMap(NSImage.init(data:))
-                DispatchQueue.main.async {
-                    guard let self, self.artworkKey == key else { return }
-                    self.onArtwork?(image)
-                }
+        case .data(let data):
+            DispatchQueue.global(qos: .utility).async { deliver(Artwork(data: data)) }
+        case .url(let url):
+            onArtwork?(nil)
+            Network.session.dataTask(with: url) { data, _, _ in
+                deliver(data.flatMap(Artwork.init(data:)))
             }.resume()
         }
-    }
-
-    /// AppleScript escribe los decimales según el idioma del sistema («1,5» en español).
-    private static func number(_ text: String) -> Double? {
-        Double(text.replacingOccurrences(of: ",", with: "."))
     }
 
     private func handle(_ info: [AnyHashable: Any]?, from player: Player) {
@@ -261,15 +312,14 @@ final class MediaMonitor {
     /// Las notificaciones solo llegan al cambiar algo, así que al arrancar se pregunta al reproductor.
     private func queryIfRunning(_ player: Player) {
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleID).isEmpty else { return }
-        let script = """
-        tell application "\(player.rawValue)"
-            if player state is playing then return name of current track & linefeed & artist of current track
-        end tell
-        """
-        runAppleScript(script) { [weak self] output in
-            let lines = output.split(separator: "\n", maxSplits: 1).map(String.init)
-            guard let title = lines.first else { return }
-            self?.update(Track(player: player, title: title, artist: lines.count > 1 ? lines[1] : "", isPlaying: true))
+        queue.async { [weak self] in
+            guard player.get(AppleEvent.property("pPlS"))?.enumCodeValue == AppleEvent.code("kPSP") else { return }
+            let track = AppleEvent.property("pTrk")
+            guard let title = player.get(AppleEvent.property("pnam", of: track))?.text else { return }
+            let artist = player.get(AppleEvent.property("pArt", of: track))?.text ?? ""
+            DispatchQueue.main.async {
+                self?.update(Track(player: player, title: title, artist: artist, isPlaying: true))
+            }
         }
     }
 
@@ -281,23 +331,6 @@ final class MediaMonitor {
             onArtwork?(nil)
         } else {
             refreshDetails()
-        }
-    }
-
-    /// Se usa osascript en segundo plano para que la petición de permiso no congele la interfaz.
-    private func runAppleScript(_ source: String, completion: @escaping (String) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process()
-            let pipe = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", source]
-            process.standardOutput = pipe
-            process.standardError = FileHandle.nullDevice
-            guard (try? process.run()) != nil else { return }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            DispatchQueue.main.async { completion(output) }
         }
     }
 }
@@ -586,6 +619,7 @@ final class ScreenLockMonitor {
     }
 
     private func update() {
+        updateCheck()
         let value = locked || displaysAsleep
         guard value != hidden else { return }
         hidden = value
@@ -594,15 +628,25 @@ final class ScreenLockMonitor {
 
     private func setLocked(_ value: Bool) {
         locked = value
+    }
+
+    /// Por si se pierde el aviso de desbloqueo: la isla no debe quedarse escondida.
+    /// Solo con la pantalla encendida, que es cuando se puede desbloquear: bloqueado toda la noche
+    /// con la pantalla apagada no despierta a la app.
+    private func updateCheck() {
+        let needed = locked && !displaysAsleep
+        guard needed != (check != nil) else { return }
         check?.invalidate()
         check = nil
-        guard value else { return }
-        // Por si se pierde el aviso de desbloqueo: la isla no debe quedarse escondida
-        check = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        guard needed else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             guard let self, !Self.sessionIsLocked() else { return }
             self.setLocked(false)
             self.update()
         }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        check = timer
     }
 
     private static func sessionIsLocked() -> Bool {

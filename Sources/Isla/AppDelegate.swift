@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = IslandModel()
     private var panel: IslandPanel!
     private let screenLock = ScreenLockMonitor()
@@ -46,14 +46,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Salir de Isla", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
 
-        // El monitor global cubre el ratón fuera de la isla y el local cuando está encima
-        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { [weak self] _ in
+        // El monitor global cubre el ratón fuera de la isla y el local cuando está encima.
+        // Fuera solo interesa el movimiento: arrastrar en otras apps (seleccionar texto, mover ventanas)
+        // genera muchísimos eventos y no debe abrir la isla.
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] _ in
             self?.updateHover()
         }) {
             monitors.append(global)
         }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: events, handler: { [weak self] event in
+        if let local = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged], handler: { [weak self] event in
             self?.updateHover()
             return event
         }) {
@@ -106,17 +107,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Se llama con cada movimiento del ratón en todo el sistema, así que lejos de la isla
+    /// sale enseguida y no toca la ventana si no cambia nada.
     private func updateHover() {
         let inside = panel.islandRect.contains(NSEvent.mouseLocation)
-        panel.ignoresMouseEvents = !inside
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
         if inside {
             collapse?.cancel()
             collapse = nil
             // Si el ratón sale muy rápido puede no llegar ningún evento: se comprueba aparte
             if hoverCheck == nil {
-                hoverCheck = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
                     self?.updateHover()
                 }
+                timer.tolerance = 0.05
+                RunLoop.main.add(timer, forMode: .common)
+                hoverCheck = timer
             }
             if !model.hovering, !closedBySwipe, opening == nil, UserDefaults.standard.bool(forKey: Preference.expandOnHover) {
                 let work = DispatchWorkItem { [weak self] in
@@ -132,10 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         closedBySwipe = false
-        opening?.cancel()
-        opening = nil
+        if let opening {
+            opening.cancel()
+            self.opening = nil
+        }
         guard model.hovering else {
-            stopHoverCheck()
+            if hoverCheck != nil { stopHoverCheck() }
             return
         }
         if collapse == nil {
@@ -214,11 +222,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.title = "Ajustes de Isla"
             window.styleMask = [.titled, .closable, .resizable]
             window.isReleasedWhenClosed = false
+            window.delegate = self
             window.center()
             settingsWindow = window
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Los ajustes se abren poco: al cerrarlos se libera la ventana y toda su interfaz.
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === settingsWindow else { return }
+        DispatchQueue.main.async { [weak self] in self?.settingsWindow = nil }
     }
 }
 
@@ -244,7 +259,10 @@ final class IslandPanel: NSPanel {
         acceptsMouseMovedEvents = true
         level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        contentView = FirstMouseHostingView(rootView: IslandView(model: model))
+        let host = FirstMouseHostingView(rootView: IslandView(model: model))
+        // La ventana tiene tamaño fijo: así SwiftUI no recalcula su tamaño ideal tras cada cambio
+        host.sizingOptions = []
+        contentView = host
     }
 
     override var canBecomeKey: Bool { true }
@@ -254,42 +272,50 @@ final class IslandPanel: NSPanel {
 
     func applyPreferences() {
         let defaults = UserDefaults.standard
-        sharingType = defaults.bool(forKey: Preference.hideFromCapture) ? .none : .readOnly
+        let sharing: NSWindow.SharingType = defaults.bool(forKey: Preference.hideFromCapture) ? .none : .readOnly
+        if sharingType != sharing { sharingType = sharing }
         var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         if !defaults.bool(forKey: Preference.hideInFullscreen) { behavior.insert(.fullScreenAuxiliary) }
         if collectionBehavior != behavior { collectionBehavior = behavior }
     }
+
+    /// Marco de la pantalla con la isla. Se guarda al recolocarla para no consultar las pantallas
+    /// con cada movimiento del ratón.
+    private var screenFrame: CGRect?
 
     private var islandScreen: NSScreen? {
         NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main
     }
 
     func reposition() {
-        guard let screen = islandScreen else { return }
+        guard let screen = islandScreen else {
+            screenFrame = nil
+            return
+        }
+        screenFrame = screen.frame
         let notch = Self.notchSize(of: screen)
         if model.notch != notch { model.notch = notch }
         let hardware = Self.hasHardwareNotch(screen)
         if model.hardwareNotch != hardware { model.hardwareNotch = hardware }
-        setFrame(
-            CGRect(
-                x: screen.frame.midX - Self.canvas.width / 2,
-                y: screen.frame.maxY - Self.canvas.height,
-                width: Self.canvas.width,
-                height: Self.canvas.height
-            ),
-            display: true
+        let target = CGRect(
+            x: screen.frame.midX - Self.canvas.width / 2,
+            y: screen.frame.maxY - Self.canvas.height,
+            width: Self.canvas.width,
+            height: Self.canvas.height
         )
+        // Cualquier cambio de ajustes llega aquí: si la ventana ya está en su sitio no se redibuja
+        if frame != target { setFrame(target, display: true) }
     }
 
     /// Zona de la pantalla que ocupa ahora la isla, con un margen para que sea fácil de alcanzar.
     var islandRect: CGRect {
-        guard let screen = islandScreen else { return .zero }
+        guard let screen = screenFrame else { return .zero }
         let size = model.size
         // En reposo la isla mide lo que el notch: algo más de margen para alcanzarla
         let margin = model.mode == .idle ? CGSize(width: 9, height: 4) : CGSize(width: 4, height: 3)
         return CGRect(
-            x: screen.frame.midX - size.width / 2,
-            y: screen.frame.maxY - size.height,
+            x: screen.midX - size.width / 2,
+            y: screen.maxY - size.height,
             width: size.width,
             height: size.height
         ).insetBy(dx: -margin.width, dy: -margin.height)

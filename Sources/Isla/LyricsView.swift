@@ -16,33 +16,31 @@ struct LyricsView: View {
     var dim: Double
 
     var body: some View {
-        TimelineView(PausableSchedule(interval: 0.1, paused: !active || !track.isPlaying)) { context in
+        // Despierta solo cuando empieza una línea, no varias veces por segundo
+        TimelineView(SongSchedule(track: track, paused: !active) { time in
+            lyrics.nextStart(after: time + Lyrics.lineLead).map { $0 - Lyrics.lineLead }
+        }) { context in
             let index = lyrics.lineIndex(at: (track.position(at: context.date) ?? 0) + Lyrics.lineLead)
             let current = index ?? 0
             let center = rows / 2
-            VStack(spacing: 0) {
-                ForEach(lyrics.lines.indices, id: \.self) { line in
+            // Solo existen las líneas cercanas; el resto de la canción no se construye
+            let nearby = max(current - center - 1, 0)...min(current + center + 1, lyrics.lines.count - 1)
+            ZStack(alignment: .top) {
+                ForEach(nearby, id: \.self) { line in
                     let distance = abs(line - current)
-                    Group {
-                        // Solo se dibujan las líneas cercanas; el resto queda fuera de la vista
-                        if distance <= center + 1 {
-                            LyricText(line: lyrics.lines[line], track: track, live: active && line == index, color: color, dim: dim)
-                        } else {
-                            Color.clear
-                        }
-                    }
-                    .font(font)
-                    .foregroundStyle(color)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-                    .frame(height: rowHeight)
-                    .opacity(opacity(line: line, index: index, distance: distance))
-                    .scaleEffect(line == index || rows == 1 ? 1 : 0.92, anchor: UnitPoint(x: alignment == .leading ? 0 : 0.5, y: 0.5))
-                    .blur(radius: rows > 1 && distance >= 2 ? 1.2 : 0)
+                    LyricText(line: lyrics.lines[line], track: track, live: active && line == index, color: color, dim: dim)
+                        .font(font)
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                        .frame(height: rowHeight)
+                        .opacity(opacity(line: line, index: index, distance: distance))
+                        .scaleEffect(line == index || rows == 1 ? 1 : 0.92, anchor: UnitPoint(x: alignment == .leading ? 0 : 0.5, y: 0.5))
+                        .blur(radius: rows > 1 && distance >= 2 ? 1.2 : 0)
+                        .offset(y: CGFloat(line - current + center) * rowHeight)
                 }
             }
-            .offset(y: CGFloat(center - current) * rowHeight)
             .animation(.spring(response: 0.5, dampingFraction: 0.86), value: index)
         }
         .frame(maxWidth: .infinity)
@@ -82,10 +80,21 @@ struct LyricText: View {
         if line.words.isEmpty {
             Text(verbatim: line.text.isEmpty ? "♪" : line.text)
         } else {
-            TimelineView(.animation(minimumInterval: 1 / 30, paused: !live || !track.isPlaying)) { context in
+            TimelineView(SongSchedule(track: track, paused: !live, next: nextFrame)) { context in
                 words(at: live ? track.position(at: context.date) ?? 0 : .infinity)
             }
         }
+    }
+
+    /// Mientras se canta una palabra, 30 veces por segundo para que el brillo avance suave;
+    /// entre palabras y tras la última, nada hasta que empiece la siguiente.
+    private func nextFrame(after time: Double) -> Double? {
+        guard #available(macOS 15, *) else {
+            // Sin el brillo progresivo de macOS 15 cada palabra se enciende de golpe al empezar
+            return line.words.first { $0.start > time }?.start
+        }
+        guard let word = line.words.first(where: { $0.end > time }) else { return nil }
+        return time < word.start ? word.start : min(time + 1.0 / 30, word.end)
     }
 
     @ViewBuilder
