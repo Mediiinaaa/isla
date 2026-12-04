@@ -2,6 +2,7 @@ import AppKit
 import AudioToolbox
 import CoreAudio
 import IOKit.ps
+import os
 
 // MARK: - Música
 
@@ -17,22 +18,116 @@ enum Player: String {
     fileprivate var shuffleProperty: String { self == .spotify ? "pShu" : "pShE" }
     fileprivate var repeatProperty: String { self == .spotify ? "pRep" : "pRpt" }
 
-    /// Estas tres llamadas bloquean: solo se usan desde la cola del reproductor.
+    /// El reproductor contesta en milisegundos: si tarda más, el envío se ha quedado colgado.
+    /// Antes se esperaba 30 s y, como todo pasa por una cola, cada botón quedaba detrás de esas esperas.
+    private static let queryTimeout: TimeInterval = 3
+    private static let commandTimeout: TimeInterval = 2
+
+    /// Envía un Apple Event directo y anota si el canal responde. Bloquea: solo desde las colas del monitor.
+    private func send(_ event: NSAppleEventDescriptor, timeout: TimeInterval) -> Result<NSAppleEventDescriptor, AppleEventError> {
+        let result = AppleEvent.send(event, timeout: timeout)
+        switch result {
+        case .success:
+            directLink.withLock { $0 = true }
+        case .failure(let error):
+            if error.answered {
+                directLink.withLock { $0 = true }
+            } else if error.unresponsive {
+                directLink.withLock { $0 = false }
+            }
+        }
+        return result
+    }
+
     fileprivate func get(_ specifier: NSAppleEventDescriptor) -> NSAppleEventDescriptor? {
         let event = AppleEvent.make("core", "getd", to: bundleID)
         event.setParam(specifier, forKeyword: AppleEvent.code("----"))
-        return AppleEvent.send(event)
+        return try? send(event, timeout: Self.queryTimeout).get()
     }
 
-    fileprivate func set(_ specifier: NSAppleEventDescriptor, to value: NSAppleEventDescriptor) {
+    private func set(_ specifier: NSAppleEventDescriptor, to value: NSAppleEventDescriptor) -> AppleEventError? {
         let event = AppleEvent.make("core", "setd", to: bundleID)
         event.setParam(specifier, forKeyword: AppleEvent.code("----"))
         event.setParam(value, forKeyword: AppleEvent.code("data"))
-        AppleEvent.send(event)
+        return failure(of: send(event, timeout: Self.commandTimeout))
     }
 
-    fileprivate func perform(_ command: MediaCommand) {
-        AppleEvent.send(AppleEvent.make(suite, command.rawValue, to: bundleID))
+    private func command(_ id: String) -> AppleEventError? {
+        failure(of: send(AppleEvent.make(suite, id, to: bundleID), timeout: Self.commandTimeout))
+    }
+
+    private func failure(of result: Result<NSAppleEventDescriptor, AppleEventError>) -> AppleEventError? {
+        if case .failure(let error) = result { return error }
+        return nil
+    }
+
+    /// Una orden de los botones o los gestos. Bloquea: solo desde la cola de órdenes.
+    fileprivate func run(_ action: PlayerAction) {
+        if directLink.withLock({ $0 }) {
+            guard let error = perform(action), error.unresponsive else { return }
+            // Saltar de canción no se reintenta: si el evento llegase tarde, saltaría dos
+            guard action.isRepeatable else { return }
+        }
+        Osascript.run(script(for: action))
+    }
+
+    /// nil si el reproductor la ha atendido.
+    private func perform(_ action: PlayerAction) -> AppleEventError? {
+        switch action {
+        case .play: return command("Play")
+        case .pause: return command("Paus")
+        case .next: return command("Next")
+        case .previous: return command("Prev")
+        case .shuffle(let on): return set(AppleEvent.property(shuffleProperty), to: AppleEvent.boolean(on))
+        case .repeatMode(let mode): return set(AppleEvent.property(repeatProperty), to: mode.descriptor(for: self))
+        case .seek(let seconds): return set(AppleEvent.property("pPos"), to: NSAppleEventDescriptor(double: seconds))
+        }
+    }
+
+    /// La misma orden en AppleScript, para osascript. No abre el reproductor si se ha cerrado.
+    private func script(for action: PlayerAction) -> String {
+        let order: String
+        switch action {
+        case .play: order = "play"
+        case .pause: order = "pause"
+        case .next: order = "next track"
+        case .previous: order = "previous track"
+        case .shuffle(let on):
+            order = (self == .spotify ? "set shuffling to " : "set shuffle enabled to ") + (on ? "true" : "false")
+        case .repeatMode(let mode):
+            switch self {
+            case .spotify: order = "set repeating to " + (mode == .off ? "false" : "true")
+            case .music: order = "set song repeat to " + (mode == .one ? "one" : mode == .all ? "all" : "off")
+            }
+        case .seek(let seconds):
+            order = String(format: "set player position to %.2f", seconds)
+        }
+        return "if application \"\(rawValue)\" is running then tell application \"\(rawValue)\" to \(order)"
+    }
+}
+
+/// Si los Apple Events directos de Isla obtienen respuesta. A veces se quedan colgados dentro de la app:
+/// cada envío esperaba sin llegar al reproductor hasta reiniciarla. Entonces las órdenes van por osascript,
+/// que es un proceso nuevo cada vez, y las consultas siguen probando el camino directo hasta que vuelva a contestar.
+private let directLink = OSAllocatedUnfairLock(initialState: true)
+
+/// AppleScript en un proceso aparte. Cuesta más que un Apple Event directo, así que solo es el respaldo
+/// de las órdenes: cada vez parte de cero y no le afecta que los eventos de la app se hayan quedado colgados.
+private enum Osascript {
+    static func run(_ source: String, timeout: TimeInterval = 10) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", source]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        do {
+            try process.run()
+        } catch {
+            return
+        }
+        if finished.wait(timeout: .now() + timeout) == .timedOut { process.terminate() }
     }
 }
 
@@ -95,10 +190,21 @@ struct Track: Equatable {
     }
 }
 
-enum MediaCommand: String {
-    case playPause = "PlPs"
-    case next = "Next"
-    case previous = "Prev"
+/// Lo que se le pide al reproductor desde la isla. Reproducir, pausar y los modos se piden con su valor final
+/// y no como «cambia»: así repetir una orden que no llegó a contestar no la deshace.
+enum PlayerAction {
+    case play, pause, next, previous
+    case shuffle(Bool)
+    case repeatMode(RepeatMode)
+    case seek(Double)
+
+    /// Hacerla dos veces deja lo mismo que una.
+    var isRepeatable: Bool {
+        switch self {
+        case .next, .previous: return false
+        default: return true
+        }
+    }
 }
 
 /// Dónde está la carátula: Spotify da un enlace y Música los bytes de la imagen.
@@ -148,9 +254,11 @@ final class MediaMonitor {
     private var artworkKey: String?
     /// Una posición pedida antes de un salto llega con el valor antiguo y se descarta.
     private var seekDate = Date.distantPast
-    /// Una sola cola en segundo plano: los eventos llegan en orden y el hilo principal nunca espera,
+    /// Las consultas van en una cola en segundo plano: llegan en orden y el hilo principal nunca espera,
     /// ni siquiera mientras macOS pide permiso para controlar el reproductor.
     private let queue = DispatchQueue(label: "io.github.mediiinaaa.isla.player", qos: .utility)
+    /// Los botones van en otra: una consulta lenta no debe retrasar la orden que da el usuario.
+    private let commands = DispatchQueue(label: "io.github.mediiinaaa.isla.commands", qos: .userInitiated)
 
     func start() {
         for player in [Player.spotify, .music] {
@@ -165,46 +273,51 @@ final class MediaMonitor {
         }
     }
 
-    func send(_ command: MediaCommand) {
-        guard let player = current?.player else { return }
-        queue.async(qos: .userInitiated) { player.perform(command) }
+    private func run(_ action: PlayerAction, on player: Player, then completion: (() -> Void)? = nil) {
+        commands.async {
+            player.run(action)
+            if let completion { DispatchQueue.main.async(execute: completion) }
+        }
     }
 
+    func togglePlayback() {
+        guard let track = current else { return }
+        run(track.isPlaying ? .pause : .play, on: track.player)
+    }
+
+    func nextTrack() {
+        guard let player = current?.player else { return }
+        run(.next, on: player)
+    }
+
+    func previousTrack() {
+        guard let player = current?.player else { return }
+        run(.previous, on: player)
+    }
+
+    /// Se pide el valor que muestra la isla al pulsar, el mismo que ve el usuario.
     func toggleShuffle() {
         guard var track = current else { return }
-        let player = track.player
-        queue.async(qos: .userInitiated) {
-            // Se lee el valor real, como «set shuffling to not shuffling»
-            let property = AppleEvent.property(player.shuffleProperty)
-            guard let shuffle = player.get(property)?.bool else { return }
-            player.set(property, to: AppleEvent.boolean(!shuffle))
-        }
-        track.shuffle = !(track.shuffle ?? false)
+        let shuffle = !(track.shuffle ?? false)
+        run(.shuffle(shuffle), on: track.player)
+        track.shuffle = shuffle
         current = track
         onChange?(track)
     }
 
     func toggleRepeat() {
         guard var track = current else { return }
-        let player = track.player
-        queue.async(qos: .userInitiated) {
-            let property = AppleEvent.property(player.repeatProperty)
-            guard let value = player.get(property) else { return }
-            player.set(property, to: RepeatMode(value, player: player).next(for: player).descriptor(for: player))
-        }
-        track.repeatMode = (track.repeatMode ?? .off).next(for: player)
+        let mode = (track.repeatMode ?? .off).next(for: track.player)
+        run(.repeatMode(mode), on: track.player)
+        track.repeatMode = mode
         current = track
         onChange?(track)
     }
 
     func seek(to seconds: Double) {
         guard var track = current else { return }
-        let player = track.player
-        queue.async(qos: .userInitiated) { [weak self] in
-            player.set(AppleEvent.property("pPos"), to: NSAppleEventDescriptor(double: seconds))
-            // Se vuelve a preguntar al terminar para no leer la posición antigua mientras el reproductor salta.
-            DispatchQueue.main.async { self?.refreshDetails() }
-        }
+        // Se vuelve a preguntar al terminar para no leer la posición antigua mientras el reproductor salta.
+        run(.seek(seconds), on: track.player) { [weak self] in self?.refreshDetails() }
         track.position = seconds
         track.positionDate = Date()
         seekDate = track.positionDate

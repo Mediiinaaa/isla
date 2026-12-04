@@ -273,9 +273,9 @@ final class IslandModel {
 
     func toggleShuffle() { media.toggleShuffle() }
     func toggleRepeat() { media.toggleRepeat() }
-    func togglePlayback() { media.send(.playPause) }
-    func nextTrack() { media.send(.next) }
-    func previousTrack() { media.send(.previous) }
+    func togglePlayback() { media.togglePlayback() }
+    func nextTrack() { media.nextTrack() }
+    func previousTrack() { media.previousTrack() }
     func seek(to seconds: Double) { media.seek(to: seconds) }
 
     func refreshOutputs() {

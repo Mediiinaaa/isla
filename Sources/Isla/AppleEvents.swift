@@ -48,16 +48,34 @@ enum AppleEvent {
         )
     }
 
-    /// Bloquea hasta la respuesta: la primera vez macOS pide permiso y espera al usuario.
+    /// Bloquea hasta la respuesta o hasta `timeout` segundos: la primera vez macOS pide permiso.
     /// Si la aplicación no está abierta falla al momento, sin abrirla.
-    @discardableResult
-    static func send(_ event: NSAppleEventDescriptor) -> NSAppleEventDescriptor? {
-        guard let reply = try? event.sendEvent(options: [.waitForReply, .canInteract], timeout: 30),
-              reply.paramDescriptor(forKeyword: code("errn")) == nil
-        else { return nil }
+    static func send(_ event: NSAppleEventDescriptor, timeout: TimeInterval) -> Result<NSAppleEventDescriptor, AppleEventError> {
+        let reply: NSAppleEventDescriptor
+        do {
+            reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: timeout)
+        } catch {
+            return .failure(AppleEventError(status: OSStatus(truncatingIfNeeded: (error as NSError).code), answered: false))
+        }
+        if let status = reply.paramDescriptor(forKeyword: code("errn")) {
+            return .failure(AppleEventError(status: status.int32Value, answered: true))
+        }
         // Las órdenes sin resultado responden sin parámetro directo
-        return reply.paramDescriptor(forKeyword: code("----")) ?? .null()
+        return .success(reply.paramDescriptor(forKeyword: code("----")) ?? .null())
     }
+}
+
+struct AppleEventError: Error {
+    var status: OSStatus
+    /// La aplicación ha contestado, aunque sea con un error.
+    var answered: Bool
+
+    /// El usuario no ha dado permiso para controlarla (errAEEventNotPermitted).
+    var notPermitted: Bool { status == -1743 }
+    /// La aplicación no está abierta (procNotFound).
+    var notRunning: Bool { status == -600 }
+    /// Sin respuesta y sin un motivo conocido: el envío se ha quedado colgado o ha caducado.
+    var unresponsive: Bool { !answered && !notPermitted && !notRunning }
 }
 
 extension NSAppleEventDescriptor {
